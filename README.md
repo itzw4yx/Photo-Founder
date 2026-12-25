@@ -1,118 +1,43 @@
 <div align="center">
 
+<img src="assets/cover.png" alt="Photo Founder logo" width="160">
+
 # Photo Founder
 
-**Dual-Mode AI Media Discovery, Semantic Local Indexer & Built-in Studio Editor**
-
-[![Python](https://shields.io)](https://python.org)
-[![PySide6](https://shields.io)](https://qt.io)
-[![AI Engine](https://shields.io)](https://huggingface.co)
-[![License: MIT](https://shields.io)](LICENSE)
-
-Search thousands of local files offline using natural language, discover high-resolution web media, stream or download videos, and edit photos with AI inside a hardware-accelerated dark glass interface.
-
-[Key Features](#key-features) • [Screenshots](#screenshots) • [Installation](#installation) • [Offline AI Setup](#100-offline-ai-setup) • [Architecture](#architecture--privacy)
+Local AI media search, site-specific web discovery, and photo and video editing.
 
 </div>
 
----
+## Features
 
-## Key Features
-
-### Offline Semantic AI Search
-- **Natural Language Queries:** Locate local images, GIFs, and videos by describing their visual content (e.g., *"dark neon car"*, *"minimalist monochrome wallpaper"*, *"sunset horizon"*) powered by OpenAI's **CLIP (`ViT-B-32`)**.
-- **High-Speed SQLite Indexing:** Utilizes WAL-mode SQLite (`media_index.db`) and fast thumbnail pre-processing to index large media libraries with minimal memory overhead.
-
-### Multi-Source Online Search & Embedded Player
-- **Targeted Web Discovery:** Search across the web or restrict queries to specific domains such as `pinterest.com` or `youtube.com`.
-- **Frameless Media Modal:** Stream YouTube links and local MP4/WEBM/MOV files inside a blur-backed modal player with fade-in overlay controls and background multi-resolution downloading (`1080p`, `720p`, `480p`) via `yt-dlp`.
-
-### AI & Studio Photo Editor
-- **One-Click AI Background Removal:** Powered by `rembg` (`u2net`) with smart high-resolution alpha mask scaling to prevent memory spikes on ultra-HD assets.
-- **2x / 4x Smart Upscaling:** Lanczos resampling combined with Unsharp Mask filtering and a non-blocking glass spinner overlay.
-- **Studio Adjustments:** Real-time Brightness, Contrast, 90-degree Rotation, B&W conversion, and lossless PNG export.
-
-### Custom UI & Fluid Motion System
-- **Frameless Dark Glass Interface:** Custom window chrome featuring staggered tile page transitions and liquid wave progress indicators.
-- **Dedicated Workspace Modes:** Switch seamlessly between **Photo**, **Video**, and **Profile / Banner (1:1 & Wide)** modes with automatic resolution (`720p`, `1080p`, `2K/4K`) and aspect-ratio filtering.
-
----
-
-## Screenshots
-
-| Workspace Mode Selector | AI Search & Media Grid | Built-in AI Studio Editor |
-| :---: | :---: | :---: |
-| ![Mode Selector](assets/preview_modes.png) | ![Main Grid](assets/preview_search.png) | ![Studio Editor](assets/preview_editor.png) |
-
----
+- Index local images, GIFs and videos with CLIP and search by description.
+- Search a specified website for images or videos. Results are restricted to pages from that site, although their media may be hosted on a CDN.
+- Filter by media type, resolution and aspect ratio.
+- Edit photos with brightness, contrast, rotation, black-and-white, upscaling and background removal.
+- Edit videos with trimming, rotation, brightness, contrast, resizing and audio removal. Export MP4 or GIF.
+- Preview results and load additional cards while scrolling.
 
 ## Installation
 
-<<<<<<< HEAD
-1. Open a terminal in the project folder.
-=======
-### 1. Clone the Repository
-```bash
-git clone https://github.com
-cd Photo-Founder
-```
->>>>>>> 806d95b05ee5d580af5e3b8d148e96b0ccc0dd9d
+Use Python 3.12 and create a virtual environment in the project folder.
 
-### 2. Create a Virtual Environment (Recommended)
-```bash
-python -m venv venv
-# Windows:
-venv\Scripts\activate
-# macOS / Linux:
-source venv/bin/activate
-```
-
-### 3. Install Dependencies
-```bash
-pip install PySide6 pillow sentence-transformers torch numpy requests rembg onnxruntime duckduckgo-search yt-dlp opencv-python imageio-ffmpeg
-```
-
-### 4. Launch the Application
-```bash
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install PySide6 pillow sentence-transformers torch numpy requests rembg onnxruntime ddgs yt-dlp opencv-python imageio-ffmpeg
 python app.py
 ```
 
----
+The first AI index may download the CLIP model. To save it locally for offline use, run this once while connected to the internet.
 
-## 100% Offline AI Setup
-
-By default, the CLIP model is cached automatically on your first search. To bundle the model locally for strict air-gapped environments, run this command once:
-
-```bash
-python -c "from sentence_transformers import SentenceTransformer; m = SentenceTransformer('clip-ViT-B-32'); m.save('./local_model')"
+```powershell
+python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('clip-ViT-B-32').save('./local_model')"
 ```
 
-When `./local_model` is detected in the root directory, **Photo Founder** automatically enforces offline execution (`HF_HUB_OFFLINE=1`).
+Select a folder and run **Quick Index** before searching local media. Use **Online (Web)** with a website URL to search that site. Select **Edit** on a result to open the corresponding studio.
 
-<<<<<<< HEAD
-Run the application:
-```bash
-python app.py
-```
+## Data and dependencies
 
-Video indexing uses OpenCV to read dimensions and a representative frame. Run Quick Index again to update older index entries.
-=======
----
+Settings and the SQLite index use the PhotoFounder directory under Windows Local AppData, or existing project copies when no local copies exist. The application uses internet services for online search and downloads. Video editing uses FFmpeg through imageio-ffmpeg. CUDA is used when the installed PyTorch build and GPU support it.
 
-## Architecture & Privacy
-
-- **Local & Portable:** Zero telemetry, zero hardcoded user paths, and zero cloud uploads. All user settings, SQLite vector indexes, and crash diagnostics are stored dynamically inside your OS user data directory (`%LOCALAPPDATA%\PhotoFounder` on Windows).
-- **Non-Blocking Multi-Threading:** All intensive operations—AI indexing, semantic vector scoring, web scraping, stream resolution, background removal, and upscaling—execute on isolated `QThread` workers to keep the interface responsive.
-
----
-
-## Contributing
-
-Contributions, issue reports, and feature requests are welcome. Feel free to fork the repository and submit a Pull Request.
-
-## License
-
-Distributed under the **MIT License**. See `LICENSE` for more information.
->>>>>>> 806d95b05ee5d580af5e3b8d148e96b0ccc0dd9d
-
-Video Studio supports trimming, rotation, brightness, contrast, resizing, audio removal and MP4/GIF export. Online videos are downloaded to a temporary folder for editing. Search has no application result-count cap. Providers may impose their own limits.
+Search providers and individual websites may limit available results. Online editing requires a downloadable video. The project currently runs from Python source.

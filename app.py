@@ -27,14 +27,14 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QPixmap, QMovie, QPainter, QPen, QColor, QImage,
-    QLinearGradient, QPainterPath, QFont
+    QLinearGradient, QPainterPath, QFont, QIcon
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QLineEdit, QFileDialog, QSpinBox,
     QCheckBox, QScrollArea, QGridLayout, QFrame, QComboBox,
     QStackedWidget, QGraphicsOpacityEffect, QSlider, QDialog,
-    QGraphicsBlurEffect
+    QGraphicsBlurEffect, QMessageBox
 )
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -46,6 +46,9 @@ VIDEO_EXTS = {'.mp4', '.webm', '.mov', '.mkv'}
 MAX_SAFE_DIM = 8192
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSET_DIR = os.path.join(getattr(sys, "_MEIPASS", PROJECT_DIR), "assets")
+COVER_PATH = os.path.join(ASSET_DIR, "cover.png")
+ICON_PATH = os.path.join(ASSET_DIR, "app.ico")
 APP_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "PhotoFounder")
 CRASH_DIR = os.path.join(APP_DATA_DIR, "crash")
 os.makedirs(CRASH_DIR, exist_ok=True)
@@ -1503,8 +1506,9 @@ class PhotoEditorPage(QWidget):
     def load_source(self, source, is_url=False):
         try:
             if is_url:
-                data = requests.get(source, timeout=10).content
-                loaded = Image.open(BytesIO(data)).convert("RGBA")
+                response = requests.get(source, timeout=10)
+                response.raise_for_status()
+                loaded = Image.open(BytesIO(response.content)).convert("RGBA")
             else:
                 loaded = Image.open(source).convert("RGBA")
             self.true_original = loaded
@@ -1512,8 +1516,11 @@ class PhotoEditorPage(QWidget):
             self.history_idx = -1
             self.reset_img(clear_history=True)
             gc.collect()
+            return True
         except Exception:
             self.ed_status.setText("Failed to load image.")
+            QMessageBox.warning(self, "Photo Studio", "Could not load this image.")
+            return False
 
     def reset_img(self, clear_history=False):
         if self.true_original:
@@ -1619,11 +1626,14 @@ class PhotoEditorPage(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Export PNG", "edited_photo.png", "PNG Image (*.png)")
         if path:
             self.ed_status.setText("Exporting...")
-            QApplication.processEvents()
-            full_final = self._apply_pipeline_to_image(self.base_image)
-            full_final.save(path, "PNG", optimize=True)
-            self.ed_status.setText("Exported.")
-            reveal_in_explorer(path)
+            try:
+                full_final = self._apply_pipeline_to_image(self.base_image)
+                full_final.save(path, "PNG", optimize=True)
+                self.ed_status.setText("Exported.")
+                reveal_in_explorer(path)
+            except Exception as exc:
+                self.ed_status.setText("Export failed.")
+                QMessageBox.warning(self, "Export image", str(exc))
 
 class MediaCard(QFrame):
     edit_requested = Signal(str, bool)
@@ -1727,12 +1737,16 @@ class MediaCard(QFrame):
             save_path, _ = QFileDialog.getSaveFileName(self, "Save HQ Image", "image_hq.png", "PNG (*.png);;JPG (*.jpg)")
             if save_path:
                 try:
-                    data = requests.get(self.source, timeout=10).content
-                    with open(save_path, "wb") as f:
-                        f.write(data)
+                    response = requests.get(self.source, timeout=10)
+                    response.raise_for_status()
+                    with Image.open(BytesIO(response.content)) as image:
+                        if os.path.splitext(save_path)[1].lower() in (".jpg", ".jpeg"):
+                            image.convert("RGB").save(save_path, "JPEG", quality=95)
+                        else:
+                            image.save(save_path, "PNG")
                     reveal_in_explorer(save_path)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    QMessageBox.warning(self, "Save image", f"Could not save image: {exc}")
         else:
             reveal_in_explorer(self.source)
 
@@ -1740,6 +1754,7 @@ class MediaFinderApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Photo Founder")
+        self.setWindowIcon(QIcon(ICON_PATH))
         self.resize(1140, 740)
         self.setWindowFlags(Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
@@ -1786,6 +1801,10 @@ class MediaFinderApp(QMainWindow):
         topbar.setStyleSheet("border-bottom: 1px solid #1F1F23; background: transparent;")
         top_layout = QHBoxLayout(topbar)
         top_layout.setContentsMargins(16, 0, 12, 0)
+        logo = QLabel()
+        logo.setPixmap(QPixmap(COVER_PATH).scaled(26, 26, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        logo.setStyleSheet("border: none; background: transparent;")
+        top_layout.addWidget(logo)
         title = QLabel("Photo Founder")
         title.setStyleSheet("font-size: 13px; font-weight: 700; letter-spacing: 0.5px; color: #FAFAFA; border: none;")
         top_layout.addWidget(title)
@@ -1823,6 +1842,11 @@ class MediaFinderApp(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setAlignment(Qt.AlignCenter)
         layout.setSpacing(20)
+        cover = QLabel()
+        cover.setAlignment(Qt.AlignCenter)
+        cover.setPixmap(QPixmap(COVER_PATH).scaled(112, 112, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        cover.setStyleSheet("border: none; background: transparent;")
+        layout.addWidget(cover)
         lbl_head = QLabel("Photo Founder")
         lbl_head.setAlignment(Qt.AlignCenter)
         lbl_head.setStyleSheet("font-size: 28px; font-weight: 700; color: #FAFAFA; border: none;")
@@ -2312,19 +2336,20 @@ class MediaFinderApp(QMainWindow):
         dialog.exec()
 
     def open_editor(self, source, is_url):
-        for i, (src, u_flag) in enumerate(self.editable_sources):
-            if src == source and u_flag == is_url:
-                self.current_edit_idx = i
-                break
-        self.editor_page.load_source(source, is_url)
-        self.switch_page(2)
+        if self.editor_page.load_source(source, is_url):
+            for i, (src, u_flag) in enumerate(self.editable_sources):
+                if src == source and u_flag == is_url:
+                    self.current_edit_idx = i
+                    break
+            self.switch_page(2)
 
     def navigate_editor_photo(self, delta):
         if not self.editable_sources:
             return
-        self.current_edit_idx = (self.current_edit_idx + delta) % len(self.editable_sources)
-        src, is_url = self.editable_sources[self.current_edit_idx]
-        self.editor_page.load_source(src, is_url)
+        next_idx = (self.current_edit_idx + delta) % len(self.editable_sources)
+        src, is_url = self.editable_sources[next_idx]
+        if self.editor_page.load_source(src, is_url):
+            self.current_edit_idx = next_idx
 
     def open_video_player(self, source, is_local):
         dlg = VideoPlayerModal(source, is_local=is_local, parent=self)
@@ -2343,6 +2368,7 @@ class MediaFinderApp(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(ICON_PATH))
     window = MediaFinderApp()
     window.show()
     sys.exit(app.exec())
