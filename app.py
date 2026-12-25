@@ -7,6 +7,8 @@ import math
 import random
 import socket
 import urllib.parse
+import base64
+import html
 import subprocess
 import sqlite3
 import traceback
@@ -14,6 +16,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from io import BytesIO
+from html.parser import HTMLParser
 import requests
 import numpy as np
 from PIL import Image, ImageEnhance, ImageOps, ImageFilter
@@ -40,7 +43,6 @@ Image.MAX_IMAGE_PIXELS = None
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp'}
 GIF_EXTS = {'.gif'}
 VIDEO_EXTS = {'.mp4', '.webm', '.mov', '.mkv'}
-MAX_RESULT_LIMIT = 150
 MAX_SAFE_DIM = 8192
 
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -814,20 +816,46 @@ class OfflineSearchWorker(QThread):
             self.done.emit([], f"Search error: {str(exc)[:80]}")
 
 
+class PageImageResults(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.images = []
+        self.is_video = False
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        name = (attrs.get("property") or attrs.get("name") or "").lower()
+        if tag.lower() == "meta" and (name.startswith("og:video") or
+                (name == "og:type" and (attrs.get("content") or "").startswith("video"))):
+            self.is_video = True
+        if tag.lower() == "meta" and (attrs.get("property") or attrs.get("name") or "").lower() in (
+                "og:image", "twitter:image", "twitter:image:src"):
+            if attrs.get("content"):
+                self.images.append(attrs["content"])
+
+
 class OnlineSearchWorker(QThread):
     result_ready = Signal(list)
     error = Signal(str)
 
-    def __init__(self, query, custom_site, limit, want_video):
+    def __init__(self, query, custom_site, limit, want_video, want_images=True, want_gifs=False,
+                 min_pixels=0, mode="ALL"):
         super().__init__()
         self.query = query.strip()
         self.custom_site = custom_site.strip().lower()
         self.limit = limit
         self.want_video = want_video
+        self.want_images = want_images
+        self.want_gifs = want_gifs
+        self.min_pixels = min_pixels
+        self.mode = mode
         self._running = True
+        self.search_process = None
 
     def stop(self):
         self._running = False
+        if self.search_process and self.search_process.poll() is None:
+            self.search_process.terminate()
 
     @staticmethod
     def _extract_domain(raw_site):
@@ -862,11 +890,55 @@ class OnlineSearchWorker(QThread):
                     w, h = qimg.width(), qimg.height()
                     if max(w, h) > 480:
                         qimg = qimg.scaled(480, 480, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    pix = QPixmap.fromImage(qimg)
-                    return (url, w, h, pix, is_vid)
+                    return (url, w, h, qimg, is_vid)
         except Exception:
             pass
         return None
+
+    def bing_pages(self, query, domain, headers):
+        first = 1
+        seen = set()
+        while self._running:
+            response = requests.get("https://www.bing.com/search",
+                                    params={"q": query, "first": first},
+                                    headers=headers, timeout=15)
+            response.raise_for_status()
+            links = re.findall(r'<h2[^>]*>\s*<a[^>]*href="([^"]+)', response.text, re.I)
+            fresh = False
+            for link in links:
+                page = html.unescape(link)
+                try:
+                    parsed = urllib.parse.urlsplit(page)
+                    if parsed.hostname and parsed.hostname.endswith("bing.com") and parsed.path.startswith("/ck/"):
+                        encoded = urllib.parse.parse_qs(parsed.query).get("u", [""])[0]
+                        if encoded.startswith("a1"):
+                            encoded = encoded[2:]
+                            page = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8")
+                except (ValueError, UnicodeError):
+                    continue
+                if page in seen:
+                    continue
+                seen.add(page)
+                fresh = True
+                if not self._belongs_to_site(page, domain) or not self._running:
+                    continue
+                try:
+                    result = requests.get(page, headers=headers, timeout=10)
+                    if not result.ok or not self._belongs_to_site(result.url, domain):
+                        continue
+                    parser = PageImageResults()
+                    parser.feed(result.text)
+                    if parser.images:
+                        yield result.url, urllib.parse.urljoin(result.url, parser.images[0]), parser.is_video
+                except requests.RequestException:
+                    continue
+            if not fresh:
+                break
+            first += len(links)
+
+    def bing_images(self, query, domain, headers):
+        for _, image, _ in self.bing_pages(query, domain, headers):
+            yield image
 
     def run(self):
         try:
@@ -882,14 +954,16 @@ class OnlineSearchWorker(QThread):
                 self.error.emit("Please enter a website URL")
                 return
             if clean_domain in ("youtube.com", "youtu.be") and self.want_video:
-                yt_count = min(self.limit, 40)
                 cmd = [
-                    sys.executable, '-m', 'yt_dlp', f'ytsearch{yt_count}:{q}',
+                    sys.executable, '-m', 'yt_dlp', f'ytsearchall:{q}',
                     '--dump-json', '--flat-playlist', '--no-warnings'
                 ]
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
                 yt_entries = []
-                for line in res.stdout.strip().splitlines():
+                self.search_process = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, encoding="utf-8", errors="replace"
+                )
+                for line in self.search_process.stdout:
                     if not self._running:
                         break
                     try:
@@ -898,19 +972,22 @@ class OnlineSearchWorker(QThread):
                         vid_url = ("https://www.youtube.com/watch?v=" + vid_id) if vid_id else data.get("url")
                         thumb = ("https://i.ytimg.com/vi/" + vid_id + "/hqdefault.jpg") if vid_id else ""
                         if vid_url and thumb:
-                            yt_entries.append((vid_url, thumb))
+                            yt_entries.append((vid_url, thumb, data.get("width") or 0, data.get("height") or 0))
                     except Exception:
                         continue
+                self.search_process.wait()
+                self.search_process.stdout.close()
+                self.search_process = None
 
                 def fetch_yt(entry):
                     if not self._running:
                         return None
-                    v_url, th_url = entry
+                    v_url, th_url, width, height = entry
                     try:
                         img_data = requests.get(th_url, timeout=4.0, headers=headers).content
                         qimg = QImage.fromData(img_data)
                         if not qimg.isNull():
-                            return (v_url, 1280, 720, QPixmap.fromImage(qimg), True)
+                            return (v_url, width, height, qimg, True)
                     except Exception:
                         pass
                     return None
@@ -921,7 +998,7 @@ class OnlineSearchWorker(QThread):
                             break
                         if res_item:
                             items.append(res_item)
-                            if len(items) >= self.limit:
+                            if self.limit is not None and len(items) >= self.limit:
                                 break
             elif self.want_video:
                 try:
@@ -941,11 +1018,17 @@ class OnlineSearchWorker(QThread):
                             preview = self._download_image_tuple(thumb, True, headers) if thumb else None
                             if preview:
                                 _, w, h, pix, _ = preview
-                                items.append((page, w, h, pix, True))
+                                items.append((page, result.get("width") or 0, result.get("height") or 0, pix, True))
                 except Exception as exc:
-                    self.error.emit(f"Video search error: {str(exc)[:60]}")
-                    return
-            else:
+                    pass
+                if not items and self._running:
+                    for page, thumb, is_video in self.bing_pages(f"site:{clean_domain} {q} video", clean_domain, headers):
+                        if not is_video:
+                            continue
+                        preview = self._download_image_tuple(thumb, True, headers)
+                        if preview:
+                            items.append((page, 0, 0, preview[3], True))
+            if not self.want_video or self.want_images or self.want_gifs:
                 search_q = f"site:{clean_domain} {q}"
                 candidate_urls = []
                 if self._running:
@@ -955,29 +1038,48 @@ class OnlineSearchWorker(QThread):
                         except ImportError:
                             from duckduckgo_search import DDGS
                         with DDGS() as ddgs:
-                            for r in ddgs.images(query=search_q, max_results=min(self.limit * 2, 150)):
+                            for r in ddgs.images(query=search_q, max_results=None if self.limit is None else self.limit * 2):
                                 if not self._running:
                                     break
                                 u = r.get("image")
                                 if u:
+                                    is_gif = urllib.parse.urlsplit(u).path.lower().endswith(".gif")
+                                    if (is_gif and not self.want_gifs) or (not is_gif and not self.want_images):
+                                        continue
                                     page = r.get("url") or r.get("source") or ""
                                     if self._belongs_to_site(page or u, clean_domain):
                                         candidate_urls.append(u)
                     except Exception:
                         pass
+                if not candidate_urls and self._running:
+                    candidate_urls.extend(self.bing_images(search_q, clean_domain, headers))
+                candidate_urls = [u for u in candidate_urls if
+                                  (self.want_gifs if urllib.parse.urlsplit(u).path.lower().endswith(".gif")
+                                   else self.want_images)]
                 unique_urls = list(dict.fromkeys(candidate_urls))
                 with ThreadPoolExecutor(max_workers=14) as executor:
-                    futures = [executor.submit(self._download_image_tuple, u, False, headers) for u in unique_urls[:self.limit * 2]]
+                    futures = [executor.submit(self._download_image_tuple, u, False, headers)
+                               for u in unique_urls[:None if self.limit is None else self.limit * 2]]
                     for fut in as_completed(futures):
                         if not self._running:
                             break
                         res_tuple = fut.result()
                         if res_tuple:
                             items.append(res_tuple)
-                            if len(items) >= self.limit:
+                            if self.limit is not None and len(items) >= self.limit:
                                 break
             if self._running:
-                self.result_ready.emit(items[:self.limit])
+                filtered = []
+                for item in items:
+                    _, w, h, _, _ = item
+                    if w * h < self.min_pixels:
+                        continue
+                    if self.mode == "PFP" and not 0.85 <= w / max(h, 1) <= 1.15:
+                        continue
+                    if self.mode == "BANNER" and w / max(h, 1) < 1.5:
+                        continue
+                    filtered.append(item)
+                self.result_ready.emit(filtered[:self.limit])
         except Exception as e:
             if self._running:
                 log_crash(*sys.exc_info())
@@ -1525,6 +1627,7 @@ class PhotoEditorPage(QWidget):
 
 class MediaCard(QFrame):
     edit_requested = Signal(str, bool)
+    video_edit_requested = Signal(str, bool)
     video_requested = Signal(str, bool)
 
     def __init__(self, source, width, height, card_w, card_h, is_url=False, pixmap=None, is_video=False, parent=None):
@@ -1534,7 +1637,9 @@ class MediaCard(QFrame):
         self.img_h = height
         self.is_url = is_url
         self.is_video = is_video
-        self.ext = get_ext(source) if not is_url else ".jpg"
+        self.ext = get_ext(urllib.parse.urlsplit(source).path) if is_url else get_ext(source)
+        if not self.ext:
+            self.ext = ".jpg"
         self.setFixedSize(card_w, card_h)
         self.setCursor(Qt.PointingHandCursor)
         self.setStyleSheet(
@@ -1557,16 +1662,16 @@ class MediaCard(QFrame):
         lbl_res.setStyleSheet("color: #A1A1AA; font-size: 10px; border: none; background: transparent;")
         info_bar.addWidget(lbl_res)
         info_bar.addStretch()
-        if not is_video and self.ext not in VIDEO_EXTS:
-            btn_edit = QPushButton("Edit")
-            btn_edit.setCursor(Qt.PointingHandCursor)
-            btn_edit.setFixedSize(40, 22)
-            btn_edit.setStyleSheet(
-                "QPushButton { background-color: #18181B; color: #38BDF8; border: 1px solid #27272A; border-radius: 4px; font-size: 10px; font-weight: 600; }"
-                "QPushButton:hover { background-color: #38BDF8; color: #09090B; }"
-            )
-            btn_edit.clicked.connect(lambda: self.edit_requested.emit(self.source, self.is_url))
-            info_bar.addWidget(btn_edit)
+        btn_edit = QPushButton("Edit")
+        btn_edit.setCursor(Qt.PointingHandCursor)
+        btn_edit.setFixedSize(40, 22)
+        btn_edit.setStyleSheet(
+            "QPushButton { background-color: #18181B; color: #38BDF8; border: 1px solid #27272A; border-radius: 4px; font-size: 10px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #38BDF8; color: #09090B; }"
+        )
+        btn_edit.clicked.connect(lambda: (self.video_edit_requested if self.is_video or self.ext in VIDEO_EXTS or self.ext in GIF_EXTS
+                                         else self.edit_requested).emit(self.source, self.is_url))
+        info_bar.addWidget(btn_edit)
         btn_open = QPushButton("Watch" if (is_video or self.ext in VIDEO_EXTS) else ("Save" if is_url else "Found"))
         btn_open.setCursor(Qt.PointingHandCursor)
         btn_open.setFixedSize(50, 22)
@@ -1581,6 +1686,8 @@ class MediaCard(QFrame):
     def load_media(self, pixmap=None):
         tw, th = self.preview.width(), self.preview.height()
         if self.is_url and pixmap is not None:
+            if isinstance(pixmap, QImage):
+                pixmap = QPixmap.fromImage(pixmap)
             self.preview.setPixmap(pixmap.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         elif self.ext in IMAGE_EXTS:
             try:
@@ -1603,8 +1710,15 @@ class MediaCard(QFrame):
             self.preview.setMovie(self.movie)
             self.movie.start()
         elif self.ext in VIDEO_EXTS:
-            self.preview.setText(f"LOCAL VIDEO\n{self.ext.upper()}")
-            self.preview.setStyleSheet("background-color: #09090B; color: #38BDF8; font-weight: bold; font-size: 12px; border: none;")
+            try:
+                frame = _prep_thumb_for_index((self.source, self.ext))
+                if frame and frame[4]:
+                    self.preview.setPixmap(QPixmap.fromImage(ImageQt(frame[4])).scaled(
+                        tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                else:
+                    self.preview.setText("Video")
+            except Exception:
+                self.preview.setText("Video")
 
     def quick_action(self):
         if self.is_video or self.ext in VIDEO_EXTS:
@@ -1639,12 +1753,12 @@ class MediaFinderApp(QMainWindow):
         self.online_worker = None
         self.editable_sources = []
         self.current_edit_idx = -1
+        self._grid_generation = 0
+        self._render_items = []
+        self._render_count = 0
+        self._rendering = False
         self.init_ui()
         self.load_settings()
-        self.net_timer = QTimer(self)
-        self.net_timer.timeout.connect(self.update_network_state)
-        self.net_timer.start(5000)
-        self.update_network_state()
 
     def update_network_state(self):
         online = check_internet()
@@ -1851,11 +1965,6 @@ class MediaFinderApp(QMainWindow):
         self.combo_res.addItems(["All Resolutions", "Min 720p (HD)", "Min 1080p (FHD)", "Min 2K / 4K"])
         self.combo_res.currentIndexChanged.connect(self.save_settings)
         res_count_row.addWidget(self.combo_res, 2)
-        self.spin_limit = QSpinBox()
-        self.spin_limit.setRange(1, MAX_RESULT_LIMIT)
-        self.spin_limit.setValue(16)
-        self.spin_limit.valueChanged.connect(self.save_settings)
-        res_count_row.addWidget(self.spin_limit, 1)
         left_layout.addLayout(res_count_row)
         self.file_types_container = QWidget(left)
         self.file_types_container.setStyleSheet("border: none; background: transparent;")
@@ -1924,6 +2033,7 @@ class MediaFinderApp(QMainWindow):
         self.grid.setSpacing(12)
         self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.scroll.setWidget(self.grid_widget)
+        self.scroll.verticalScrollBar().valueChanged.connect(self.on_results_scroll)
         right_layout.addWidget(self.scroll)
         self.search_spinner = WindUISearchSpinner(self.right_panel)
         body.addWidget(self.right_panel)
@@ -2006,7 +2116,6 @@ class MediaFinderApp(QMainWindow):
         try:
             data = {
                 "folder": self.selected_folder,
-                "limit": self.spin_limit.value(),
                 "res_idx": self.combo_res.currentIndex(),
                 "img": self.chk_img.isChecked(),
                 "gif": self.chk_gif.isChecked(),
@@ -2029,7 +2138,6 @@ class MediaFinderApp(QMainWindow):
             if folder and os.path.isdir(folder):
                 self.selected_folder = folder
                 self.path_input.setText(folder)
-            self.spin_limit.setValue(min(MAX_RESULT_LIMIT, data.get("limit", 16)))
             self.combo_res.setCurrentIndex(data.get("res_idx", 0))
             self.chk_img.setChecked(data.get("img", data.get("chk_img", True)))
             self.chk_gif.setChecked(data.get("gif", data.get("chk_gif", True)))
@@ -2075,6 +2183,9 @@ class MediaFinderApp(QMainWindow):
         self.btn_search.set_liquid_progress(False, 0.0)
 
     def clear_grid(self):
+        self._grid_generation += 1
+        self._render_items = []
+        self._render_count = 0
         while self.grid.count():
             item = self.grid.takeAt(0)
             w = item.widget()
@@ -2088,15 +2199,13 @@ class MediaFinderApp(QMainWindow):
         if self.indexer and self.indexer.isRunning():
             return
         self.clear_grid()
-        limit = self.spin_limit.value()
+        limit = None
         query_text = self.query_input.text().strip()
+        min_pixels = [0, 1280 * 720, 1920 * 1080, 2560 * 1440][self.combo_res.currentIndex()]
         if self.source_mode == "ONLINE":
             if not OnlineSearchWorker._extract_domain(self.site_input.text()):
                 self.status_lbl.setText("Please enter a website URL")
                 self.update_website_prompt()
-                return
-            if not check_internet():
-                self.status_lbl.setText("No internet connection.")
                 return
             if self.yt_direct_box.isVisible() and self.yt_url_input.text().strip():
                 self.open_direct_yt()
@@ -2107,8 +2216,10 @@ class MediaFinderApp(QMainWindow):
                 return
             self.search_spinner.start()
             self.status_lbl.setText("Searching web...")
-            want_vid = self.chk_vid.isChecked() and not self.chk_img.isChecked()
-            self.online_worker = OnlineSearchWorker(query_text, self.site_input.text(), limit, want_vid)
+            self.online_worker = OnlineSearchWorker(
+                query_text, self.site_input.text(), limit, self.chk_vid.isChecked(),
+                self.chk_img.isChecked(), self.chk_gif.isChecked(), min_pixels, self.aspect_mode
+            )
             self.online_worker.result_ready.connect(self.on_online_results)
             self.online_worker.error.connect(self.on_online_error)
             self.online_worker.start()
@@ -2129,7 +2240,6 @@ class MediaFinderApp(QMainWindow):
         if not allowed_exts:
             self.status_lbl.setText("Select at least one file type.")
             return
-        min_pixels = [0, 1280 * 720, 1920 * 1080, 2560 * 1440][self.combo_res.currentIndex()]
         if self.offline_worker and self.offline_worker.isRunning():
             return
         self.search_spinner.start()
@@ -2146,13 +2256,37 @@ class MediaFinderApp(QMainWindow):
             self.status_lbl.setText(status_msg)
             return
         self.editable_sources = [(p, False) for p, _, _ in final_items if get_ext(p) not in VIDEO_EXTS]
-        card_w, card_h, cols = (360, 155, 2) if self.aspect_mode == "BANNER" else (180, 200, 4)
-        for idx, (path, w, h) in enumerate(final_items):
-            card = MediaCard(path, w, h, card_w, card_h, is_url=False)
-            card.edit_requested.connect(self.open_editor)
-            card.video_requested.connect(self.open_video_player)
-            self.grid.addWidget(card, idx // cols, idx % cols)
+        self.render_results([(p, w, h, False, None, False) for p, w, h in final_items])
         self.status_lbl.setText(status_msg)
+
+    def render_results(self, items):
+        self._render_items = items
+        self._render_count = 0
+        self.render_more_results()
+
+    def on_results_scroll(self, value):
+        bar = self.scroll.verticalScrollBar()
+        if bar.maximum() > 0 and bar.maximum() - value < 500:
+            self.render_more_results()
+
+    def render_more_results(self):
+        if self._rendering:
+            return
+        self._rendering = True
+        card_w, card_h, cols = (360, 155, 2) if self.aspect_mode == "BANNER" else (180, 200, 4)
+        start = self._render_count
+        stop = min(start + 48, len(self._render_items))
+        try:
+            self._render_count = stop
+            for idx in range(start, stop):
+                source, w, h, online, pix, video = self._render_items[idx]
+                card = MediaCard(source, w, h, card_w, card_h, is_url=online, pixmap=pix, is_video=video)
+                card.edit_requested.connect(self.open_editor)
+                card.video_edit_requested.connect(self.open_video_editor)
+                card.video_requested.connect(self.open_video_player)
+                self.grid.addWidget(card, idx // cols, idx % cols)
+        finally:
+            self._rendering = False
 
     def on_online_error(self, msg):
         self.search_spinner.stop()
@@ -2169,13 +2303,13 @@ class MediaFinderApp(QMainWindow):
             self.status_lbl.setText("No web results found.")
             return
         self.editable_sources = [(url, True) for url, _, _, _, is_vid in items if not is_vid]
-        card_w, card_h, cols = (360, 155, 2) if self.aspect_mode == "BANNER" else (180, 200, 4)
-        for idx, (url, w, h, pix, is_vid) in enumerate(items):
-            card = MediaCard(url, w, h, card_w, card_h, is_url=True, pixmap=pix, is_video=is_vid)
-            card.edit_requested.connect(self.open_editor)
-            card.video_requested.connect(self.open_video_player)
-            self.grid.addWidget(card, idx // cols, idx % cols)
+        self.render_results([(url, w, h, True, pix, vid) for url, w, h, pix, vid in items])
         self.status_lbl.setText(f"{len(items)} web results loaded.")
+
+    def open_video_editor(self, source, is_url):
+        from video_editor import VideoEditorDialog
+        dialog = VideoEditorDialog(source, is_url, self)
+        dialog.exec()
 
     def open_editor(self, source, is_url):
         for i, (src, u_flag) in enumerate(self.editable_sources):
