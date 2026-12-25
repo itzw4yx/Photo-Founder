@@ -11,15 +11,11 @@ Fast local AI media indexer, online web search tool, and built-in studio editor 
 
 ## Installation
 
-1. Clone the repository:
-```bash
-git clone https://github.com
-cd Test
-```
+1. Open a terminal in the project folder.
 
 2. Install dependencies:
 ```bash
-pip install PySide6 pillow sentence-transformers torch numpy requests rembg onnxruntime duckduckgo-search yt-dlp
+pip install PySide6 pillow sentence-transformers torch numpy requests rembg onnxruntime duckduckgo-search yt-dlp opencv-python
 ```
 
 3. (Optional) Download the AI model for 100% offline usage:
@@ -33,3 +29,5 @@ Run the application:
 ```bash
 python app.py
 ```
+
+Video indexing uses OpenCV to read dimensions and a representative frame. Run Quick Index again to update older index entries.
