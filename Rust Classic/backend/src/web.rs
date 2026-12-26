@@ -143,6 +143,7 @@ fn youtube_batch(
     batch: &mut Vec<Value>,
     pixels: u64,
     aspect: &str,
+    category: &str,
     emit: &mut impl FnMut(Value),
 ) -> usize {
     let mut count = 0;
@@ -152,8 +153,32 @@ fn youtube_batch(
             let tx = tx.clone();
             scope.spawn(move || {
                 let Some(id) = value["id"].as_str() else { return };
+                  // Flat search results often omit dimensions and live status.
+                  // Resolve metadata for the two specialized searches before filtering.
+                  let mut details = value.clone();
+                  if category != "videos" {
+                      let Some(exe) = std::env::var_os("PHOTO_FOUNDER_YTDLP") else { return };
+                      let url = format!("https://www.youtube.com/watch?v={id}");
+                      let Ok(output) = backend::command(exe)
+                          .args(["--no-warnings", "--no-playlist", "--skip-download", "--dump-json", &url])
+                          .output() else { return };
+                      if !output.status.success() { return; }
+                      let Ok(full) = serde_json::from_slice::<Value>(&output.stdout) else { return };
+                      details = full;
+                  }
+                  let value = &details;
                 let w = value["width"].as_u64().unwrap_or(0) as u32;
                 let h = value["height"].as_u64().unwrap_or(0) as u32;
+                let live = value["is_live"].as_bool().unwrap_or(false)
+                    || matches!(value["live_status"].as_str(), Some("was_live" | "is_live" | "post_live"));
+                let shorts = value["webpage_url"].as_str().is_some_and(|s| s.contains("/shorts/"))
+                    || (!live && w > 0 && h > w && value["duration"].as_f64().is_some_and(|d| d <= 180.0));
+                let category_matches = match category {
+                    "shorts" => shorts && !live,
+                    "recordings" => live && !value["is_live"].as_bool().unwrap_or(false),
+                    _ => !shorts && !live,
+                };
+                if !category_matches { return; }
                 if !matches(w, h, pixels, aspect) { return; }
                 if let Ok((data, _, _)) = thumbnail(&format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")) {
                     let page = format!("https://www.youtube.com/watch?v={id}");
@@ -169,7 +194,13 @@ fn youtube_batch(
     });
     count
 }
-fn youtube(query: &str, pixels: u64, aspect: &str, mut emit: impl FnMut(Value)) -> Result<usize> {
+fn youtube(
+    query: &str,
+    pixels: u64,
+    aspect: &str,
+    category: &str,
+    mut emit: impl FnMut(Value),
+) -> Result<usize> {
     let exe =
         std::env::var_os("PHOTO_FOUNDER_YTDLP").ok_or("yt-dlp is required for YouTube search")?;
     let mut child = backend::command(exe)
@@ -177,7 +208,14 @@ fn youtube(query: &str, pixels: u64, aspect: &str, mut emit: impl FnMut(Value)) 
             "--flat-playlist",
             "--dump-json",
             "--no-warnings",
-            &format!("ytsearchall:{query}"),
+            &format!(
+                "ytsearchall:{query}{}",
+                match category {
+                    "shorts" => " shorts",
+                    "recordings" => " live stream recording",
+                    _ => "",
+                }
+            ),
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -201,10 +239,10 @@ fn youtube(query: &str, pixels: u64, aspect: &str, mut emit: impl FnMut(Value)) 
         }
         batch.push(value);
         if seen.len() == 1 || batch.len() >= 6 {
-            count += youtube_batch(&mut batch, pixels, aspect, &mut emit);
+            count += youtube_batch(&mut batch, pixels, aspect, category, &mut emit);
         }
     }
-    count += youtube_batch(&mut batch, pixels, aspect, &mut emit);
+    count += youtube_batch(&mut batch, pixels, aspect, category, &mut emit);
     if !child.wait()?.success() {
         return Err("YouTube search failed. Check yt-dlp and your connection.".into());
     }
@@ -314,6 +352,7 @@ pub fn search(
     kind: &str,
     pixels: u64,
     aspect: &str,
+    category: &str,
     mut progress: impl FnMut(f64, String),
     mut emit: impl FnMut(Value),
 ) -> Result<usize> {
@@ -321,7 +360,7 @@ pub fn search(
     let domain = host(&site);
     if domain == "youtube.com" && kind == "video" {
         progress(0.05, "Searching YouTube".into());
-        return youtube(query, pixels, aspect, emit);
+        return youtube(query, pixels, aspect, category, emit);
     }
     if domain == "commons.wikimedia.org" {
         progress(0.05, "Searching Wikimedia Commons".into());
@@ -409,6 +448,76 @@ pub fn download(source: &str, destination: &Path) -> Result<String> {
         .to_owned())
 }
 
+pub fn download_playable(source: &str, destination: &Path) -> Result<String> {
+    let exe =
+        std::env::var_os("PHOTO_FOUNDER_YTDLP").ok_or("yt-dlp is required for video playback")?;
+    let template = format!("{}.%(ext)s", destination.display());
+    let mut cmd = backend::command(exe);
+    cmd.args([
+        "--no-warnings",
+        "--no-playlist",
+        "--no-progress",
+        "--no-simulate",
+        "--match-filter",
+        "!is_live",
+        "-f",
+        "best[ext=mp4][vcodec^=avc1]/best[ext=mp4]/best",
+        "-o",
+        &template,
+        "--print",
+        "after_move:filepath",
+        source,
+    ]);
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()
+            .into());
+    }
+    let path = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .last()
+        .ok_or("No playable file was downloaded. Live streams can be opened in the browser.")?
+        .to_owned();
+    let ffmpeg = backend::tool("ffmpeg");
+    let probe = backend::command(&ffmpeg).args(["-i", &path]).output()?;
+    let info = String::from_utf8_lossy(&probe.stderr);
+    if path.to_ascii_lowercase().ends_with(".mp4") && info.contains("Video: h264") {
+        return Ok(path);
+    }
+    let playable = destination.with_extension("playable.mp4");
+    let result = backend::command(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            &path,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "26",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&playable)
+        .output()?;
+    if !result.status.success() {
+        return Err(String::from_utf8_lossy(&result.stderr)
+            .trim()
+            .to_owned()
+            .into());
+    }
+    Ok(playable.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,8 +525,14 @@ mod tests {
     #[test]
     fn limits_results_to_selected_domain() {
         let selected = site("example.com").unwrap();
-        assert!(belongs(&Url::parse("https://images.example.com/a").unwrap(), &selected));
-        assert!(!belongs(&Url::parse("https://example.com.other.org/a").unwrap(), &selected));
+        assert!(belongs(
+            &Url::parse("https://images.example.com/a").unwrap(),
+            &selected
+        ));
+        assert!(!belongs(
+            &Url::parse("https://example.com.other.org/a").unwrap(),
+            &selected
+        ));
         assert!(site("").is_err());
     }
 

@@ -304,6 +304,7 @@ class AnimatedButton(QPushButton):
         self._shine_pos = -0.3
         self._loading = False
         self._loading_label = "Processing..."
+        self._show_progress_percent = True
         self._fill_ratio = 0.0
         self._wave_phase = 0.0
         self._bubbles = []
@@ -341,9 +342,10 @@ class AnimatedButton(QPushButton):
                 placed.append({"x": x, "y": y, "r": r, "v": random.uniform(0.45, 1.15)})
         return placed
 
-    def set_liquid_progress(self, active, ratio=0.0, label="Indexing..."):
+    def set_liquid_progress(self, active, ratio=0.0, label="Indexing...", show_percent=True):
         self._loading = active
         self._loading_label = label
+        self._show_progress_percent = show_percent
         self._fill_ratio = max(0.0, min(1.0, ratio))
         if active:
             if not self._bubbles:
@@ -428,7 +430,8 @@ class AnimatedButton(QPushButton):
             font.setWeight(QFont.Bold)
             font.setPixelSize(12)
             p.setFont(font)
-            p.drawText(rect, Qt.AlignCenter, f"{self._loading_label} {int(self._fill_ratio * 100)}%")
+            suffix = f" {int(self._fill_ratio * 100)}%" if self._show_progress_percent else ""
+            p.drawText(rect, Qt.AlignCenter, self._loading_label + suffix)
             p.end()
             return
         if not self.isEnabled():
@@ -2329,11 +2332,6 @@ class MediaFinderApp(QMainWindow):
         self.editable_sources = [(url, True) for url, _, _, _, is_vid in items if not is_vid]
         self.render_results([(url, w, h, True, pix, vid) for url, w, h, pix, vid in items])
         self.status_lbl.setText(f"{len(items)} web results loaded.")
-
-    def open_video_editor(self, source, is_url):
-        from video_editor import VideoEditorDialog
-        dialog = VideoEditorDialog(source, is_url, self)
-        dialog.exec()
 
     def open_editor(self, source, is_url):
         if self.editor_page.load_source(source, is_url):

@@ -167,6 +167,7 @@ fn handle(v: Value, cache: &mut Option<(PathBuf, Clip)>) -> Result<Value> {
                 string(&v, "kind")?,
                 v["pixels"].as_u64().unwrap_or(0),
                 v["aspect"].as_str().unwrap_or("Any"),
+                v["category"].as_str().unwrap_or("videos"),
                 progress,
                 |item| {
                     if streaming {
@@ -192,6 +193,10 @@ fn handle(v: Value, cache: &mut Option<(PathBuf, Clip)>) -> Result<Value> {
             std::fs::write(string(&v, "output")?, bytes)?;
             Ok(Value::Null)
         }
+        "prepare_playback" => Ok(json!(web::download_playable(
+            string(&v, "source")?,
+            Path::new(string(&v, "destination")?)
+        )?)),
         "download" => Ok(json!(web::download(
             string(&v, "source")?,
             Path::new(string(&v, "destination")?)

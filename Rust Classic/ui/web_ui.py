@@ -6,10 +6,12 @@ from contextlib import contextmanager
 import json
 import os
 import hashlib
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QStringListModel
 from PySide6.QtGui import QImage
@@ -17,7 +19,6 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QHBoxLayout, QL
                                QPushButton, QToolButton, QVBoxLayout, QWidget)
 
 import legacy_app as ui
-from backend_bridge import OnlineSearchWorker as PreviousWebWorker
 from rust_bridge import preview_core, web_core
 from workers import Cancelled
 
@@ -31,9 +32,22 @@ class StreamingWebWorker(QThread):
         super().__init__(parent)
         self.query, self.custom_site = query, site
         self.kinds, self.pixels, self.aspect = set(kinds), pixels, aspect
+        self.category = "videos"
         self.cancelled = threading.Event()
 
-    _extract_domain = staticmethod(PreviousWebWorker._extract_domain)
+    @staticmethod
+    def _extract_domain(value):
+        try:
+            value = value.strip()
+            parsed = urlsplit(value if "://" in value else "https://" + value)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+                return ""
+            if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}", host):
+                return ""
+            return host.removeprefix("www.")
+        except ValueError:
+            return ""
 
     def stop(self):
         self.cancelled.set()
@@ -80,7 +94,8 @@ class StreamingWebWorker(QThread):
                 requests = ["all"] if len(self.kinds) > 1 else list(self.kinds)
             for kind in requests:
                 web_core.request({"op": "web_stream", "site": self.custom_site, "query": self.query,
-                                  "kind": kind, "pixels": self.pixels, "aspect": "Any"},
+                                  "kind": kind, "pixels": self.pixels, "aspect": "Any",
+                                  "category": self.category},
                                  check, on_item=receive)
             message = f"Arama tamamlandı · {count} sonuç"
         except Cancelled:
@@ -131,18 +146,9 @@ class WebPanel(QWidget):
         layout.setContentsMargins(0, 4, 0, 4)
         layout.setSpacing(7)
         layout.addWidget(self.heading("1. Site seç"))
-        presets = QHBoxLayout()
-        presets.setSpacing(4)
-        self.preset_buttons = []
-        for label, domain, video in (("YouTube", "youtube.com", True),
-                                     ("Pinterest", "pinterest.com", False),
-                                     ("Commons", "commons.wikimedia.org", False)):
-            button = QPushButton(label)
-            button.setCheckable(True)
-            button.clicked.connect(lambda _, d=domain, v=video: self.select_site(d, v))
-            presets.addWidget(button)
-            self.preset_buttons.append((button, domain))
-        layout.addLayout(presets)
+        self.presets = QComboBox()
+        self.presets.activated.connect(self.choose_preset)
+        layout.addWidget(self.presets)
         self.site = QLineEdit()
         self.site.setPlaceholderText("veya site adresi yazın")
         self.site.setText(owner.site_input.text())
@@ -175,8 +181,18 @@ class WebPanel(QWidget):
             box.setChecked(original.isChecked())
             box.toggled.connect(original.setChecked)
             original.toggled.connect(box.setChecked)
+            original.toggled.connect(self.refresh_presets)
             row.addWidget(box)
         layout.addLayout(row)
+        self.youtube_options = QWidget()
+        yt_layout = QVBoxLayout(self.youtube_options)
+        yt_layout.setContentsMargins(0, 0, 0, 0)
+        yt_layout.addWidget(QLabel("YouTube video türü"))
+        self.youtube_category = QComboBox()
+        self.youtube_category.addItems(["Normal videolar", "Shorts", "Canlı yayın kayıtları"])
+        yt_layout.addWidget(self.youtube_category)
+        layout.addWidget(self.youtube_options)
+        self.refresh_presets()
         self.advanced = QToolButton()
         self.advanced.setText("Gelişmiş filtreler")
         self.advanced.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -218,6 +234,7 @@ class WebPanel(QWidget):
         dl.addWidget(open_button)
         layout.addWidget(self.direct)
         self.direct.hide()
+        owner.chk_vid.toggled.connect(lambda _: self.sync_site(self.site.text()))
         self.sync_site(self.site.text())
 
     @staticmethod
@@ -237,13 +254,31 @@ class WebPanel(QWidget):
         self.owner.chk_vid.setChecked(video)
         self.query.setFocus()
 
+    def refresh_presets(self, *_):
+        video = self.owner.chk_vid.isChecked()
+        sites = ([("YouTube", "youtube.com", True), ("Vimeo", "vimeo.com", True)] if video else
+                 [("Unsplash", "unsplash.com", False), ("Pexels", "pexels.com", False),
+                  ("Pinterest", "pinterest.com", False), ("Wikimedia", "commons.wikimedia.org", False)])
+        sites += [("Pixabay", "pixabay.com", video)]
+        self.presets.blockSignals(True)
+        self.presets.clear()
+        self.presets.addItem("Site kısayolu seç…", None)
+        for label, domain, is_video in sites:
+            self.presets.addItem(label, (domain, is_video))
+        self.presets.blockSignals(False)
+
+    def choose_preset(self, index):
+        value = self.presets.itemData(index)
+        if value:
+            self.select_site(*value)
+        self.presets.setCurrentIndex(0)
+
     def sync_site(self, text):
         if self.site.text() != text:
             self.site.setText(text)
         domain = StreamingWebWorker._extract_domain(text)
-        for button, preset in self.preset_buttons:
-            button.setChecked(domain == preset)
         self.direct.setVisible(domain == "youtube.com")
+        self.youtube_options.setVisible(domain == "youtube.com" and self.owner.chk_vid.isChecked())
         previous = self.history.get(domain, [])
         self.history_model.setStringList([s for s in previous if isinstance(s, str)] if isinstance(previous, list) else [])
 
@@ -358,12 +393,21 @@ class WebUXMixin:
             self.refresh_busy()
 
     def open_video_player(self, source, is_local):
+        from video_player import VideoPlayer
         with self.modal_busy():
-            return super().open_video_player(source, is_local)
+            dialog = VideoPlayer(source, not is_local, self)
+            dialog.exec()
+            if dialog.edit_requested:
+                self.open_video_editor(source, not is_local)
 
     def open_direct_yt(self):
-        with self.modal_busy():
-            return super().open_direct_yt()
+        from urllib.parse import urlsplit
+        source = self.yt_url_input.text().strip()
+        host = (urlsplit(source).hostname or "").lower()
+        if host not in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"):
+            self.status_lbl.setText("Geçerli bir YouTube video bağlantısı girin.")
+            return
+        self.open_video_player(source, False)
 
     def open_editor(self, source, is_url):
         if not is_url:
@@ -457,6 +501,10 @@ class WebUXMixin:
         if not kinds:
             self.status_lbl.setText("En az bir sonuç türü seçin.")
             return
+        if StreamingWebWorker._extract_domain(site) == "youtube.com" and kinds != ["video"]:
+            self.status_lbl.setText("YouTube yalnızca Video türünde kullanılabilir.")
+            self.web_panel.site.setFocus()
+            return
         self.clear_grid()
         self.editable_sources = []
         self._web_count = 0
@@ -464,6 +512,7 @@ class WebUXMixin:
         self.scroll.show()
         pixels = [0, 1280 * 720, 1920 * 1080, 2560 * 1440][self.combo_res.currentIndex()]
         worker = StreamingWebWorker(query, site, kinds, pixels, self.aspect_mode, self)
+        worker.category = ("videos", "shorts", "recordings")[self.web_panel.youtube_category.currentIndex()]
         self.online_worker = worker
         worker.batch_ready.connect(self.web_batch)
         worker.progress_text.connect(self.status_lbl.setText)

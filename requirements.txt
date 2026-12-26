@@ -2,8 +2,6 @@ PySide6
 Pillow
 numpy
 requests
-sentence-transformers
-torch
 opencv-python
 imageio-ffmpeg
 yt-dlp

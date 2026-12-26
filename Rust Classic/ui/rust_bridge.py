@@ -1,7 +1,6 @@
 """Qt adapter for the Rust core. The original widgets and animations remain unchanged."""
 from __future__ import annotations
 
-import base64
 import atexit
 import os
 import queue
@@ -75,9 +74,7 @@ class Core:
 
     def start(self) -> None:
         import json
-        exe = ROOT / "bin" / ("photo-founder-core-web2.exe" if os.name == "nt" else "photo-founder-core-web2")
-        if not exe.is_file():
-            exe = ROOT / "bin" / ("photo-founder-core.exe" if os.name == "nt" else "photo-founder-core")
+        exe = ROOT / "bin" / ("photo-founder-core.exe" if os.name == "nt" else "photo-founder-core")
         if not exe.is_file():
             raise FileNotFoundError(f"Rust core missing: {exe}")
         p = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -134,17 +131,19 @@ class Core:
 
 
 ai_core = Core()
+search_core = Core()
 render_core = Core()
 web_core = Core()
 video_core = Core()
 preview_core = Core()
+player_core = Core()
 _import_lock = threading.Lock()
 _imported = False
 
 
 @atexit.register
 def close_cores():
-    for core in (ai_core, render_core, web_core, video_core, preview_core):
+    for core in (ai_core, search_core, render_core, web_core, video_core, preview_core, player_core):
         process = core.process
         if process is not None and process.poll() is None:
             try:
@@ -158,7 +157,7 @@ def close_cores():
 class RustEngine:
     def migrate(self):
         global _imported
-        from config import DATA
+        DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "PhotoFounder"
         with _import_lock:
             if not _imported:
                 old = DATA / "pro_index.db"
@@ -174,7 +173,7 @@ class RustEngine:
         return ai_core.request({"op": "index", "folder": str(folder), "model": model_path()}, report)
 
     def search(self, folder, query, kind, pixels, aspect, report):
-        rows = ai_core.request({"op": "search", "folder": str(folder), "query": query,
+        rows = search_core.request({"op": "search", "folder": str(folder), "query": query,
                                 "model": model_path()}, report)
         for row in rows:
             path = row["path"]
@@ -221,14 +220,6 @@ def upscale_image(source, operations, values, factor, report):
                                   "target_height": image.height*factor, "sharpen": True}, report)
 
 
-def search_web(site, query, kind, pixels, aspect, report):
-    rows = web_core.request({"op": "web", "site": site, "query": query, "kind": kind,
-                             "pixels": pixels, "aspect": aspect}, report)
-    for row in rows:
-        row["preview"] = base64.b64decode(row["preview"])
-    return rows
-
-
 def download_video(source, destination, report):
     return video_core.request({"op": "download", "source": source, "destination": destination}, report)
 
@@ -242,7 +233,6 @@ def install_backend(ui):
     import backend_bridge
     import photo_studio
     import video_studio
-    backend_bridge.search_web = search_web
     backend_bridge.upscale_image = upscale_image
     photo_studio.render_image = render_image
     photo_studio.upscale_image = upscale_image
@@ -250,11 +240,13 @@ def install_backend(ui):
     original_prepare = video_studio.prepare_video
     def prepare_video(source, remote, directory, report):
         if remote and not source.split("?")[0].lower().endswith(".gif"):
-            source = download_video(source, str(Path(directory) / "source"), report)
+            source = video_core.request({"op": "prepare_playback", "source": source, "destination": str(Path(directory) / "source")}, report)
             remote = False
         return original_prepare(source, remote, directory, report)
     video_studio.prepare_video = prepare_video
     ui.AIEngine = RustEngine
-    for name in ("IndexerWorker", "OfflineSearchWorker", "OnlineSearchWorker",
+    from web_ui import StreamingWebWorker
+    ui.OnlineSearchWorker = StreamingWebWorker
+    for name in ("IndexerWorker", "OfflineSearchWorker",
                  "RemoveBgWorker", "UpscaleWorker"):
         setattr(ui, name, getattr(backend_bridge, name))

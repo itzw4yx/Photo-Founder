@@ -1,3 +1,8 @@
 /local_model
 /media_index.db
 /settings.json
+/.venv/
+__pycache__/
+*.pyc
+/local_model/
+target/
