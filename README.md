@@ -1,25 +1,35 @@
-# Photo Founder
+<div align="center">
+  <img src="Rust%20Classic/ui/assets/cover.png" width="100" alt="Photo Founder logosu" />
+  <h1>Photo Founder</h1>
+  <p>Fotoğraf ve video keşfi, yerel AI araması ve düzenleme için masaüstü uygulaması.</p>
+</div>
 
-Güncel uygulama Rust Classic klasöründedir.
+## Özellikler
 
-## Çalıştırma
+- Yerel klasörleri indeksleme ve metinle medya arama
+- Siteye özel çevrimiçi fotoğraf ve video araması
+- Fotoğraf düzenleme, arka plan kaldırma ve büyütme
+- Video kırpma, görüntü ayarları ve dışa aktarma
 
-Rust Classic/photo-founder.exe dosyasını açın.
+## Başlangıç
 
-Python 3.12 ve bağımlılıklar için proje kökünde
+Windows üzerinde Python 3.12 ile proje kökünde
 
-    python -m venv .venv
-    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& ".\Rust Classic\photo-founder.exe"
+~~~
 
-Yerel AI indeksleme için CLIP modelini local_model klasörüne yerleştirin. Model dosyaları Git deposuna eklenmez.
+Yerel AI araması için CLIP model dosyalarını `local_model` klasörüne yerleştirin. Model dosyaları depoya dahil edilmez.
 
-## Geliştirme
+## Proje yapısı
 
-Rust kaynakları Rust Classic/backend, PySide6 arayüzü Rust Classic/ui içindedir.
+- `Rust Classic/ui` — PySide6 arayüzü
+- `Rust Classic/backend` — Rust çekirdeği
 
-    cargo build --release --locked --manifest-path "Rust Classic/backend/Cargo.toml"
-    cargo test --release --locked --manifest-path "Rust Classic/backend/Cargo.toml"
+Rust testlerini çalıştırmak için
 
-Uygulama testi için
-
-    .\.venv\Scripts\python.exe "Rust Classic/smoke.py"
+~~~powershell
+cargo test --release --locked --manifest-path "Rust Classic/backend/Cargo.toml"
+~~~
