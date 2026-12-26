@@ -1,43 +1,43 @@
 <div align="center">
-
-<img src="assets/cover.png" alt="Photo Founder logo" width="160">
-
-# Photo Founder
-
-Local AI media search, site-specific web discovery, and photo and video editing.
-
+<img src="assets/cover.png" width="112" alt="Photo Founder logo">
+<h1>Photo Founder</h1>
+<p>Yerel AI keşfi, siteye özel medya araması ve fotoğraf/video stüdyosu.</p>
 </div>
 
-## Features
+## Çalıştırma
 
-- Index local images, GIFs and videos with CLIP and search by description.
-- Search a specified website for images or videos. Results are restricted to pages from that site, although their media may be hosted on a CDN.
-- Filter by media type, resolution and aspect ratio.
-- Edit photos with brightness, contrast, rotation, black-and-white, upscaling and background removal.
-- Edit videos with trimming, rotation, brightness, contrast, resizing and audio removal. Export MP4 or GIF.
-- Preview results and load additional cards while scrolling.
+Python 3.12 kullanın. Proje klasöründe
 
-## Installation
-
-Use Python 3.12 and create a virtual environment in the project folder.
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install PySide6 pillow sentence-transformers torch numpy requests rembg onnxruntime ddgs yt-dlp opencv-python imageio-ffmpeg
+~~~powershell
+python -m pip install -r requirements.txt
 python app.py
-```
+~~~
 
-The first AI index may download the CLIP model. To save it locally for offline use, run this once while connected to the internet.
+İlk indekslemede CLIP modeli indirilebilir. `local_model` klasörü varsa yerel model kullanılır. CUDA destekli PyTorch kurulmuşsa GPU otomatik seçilir.
 
-```powershell
-python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('clip-ViT-B-32').save('./local_model')"
-```
+## Arayüz
 
-Select a folder and run **Quick Index** before searching local media. Use **Online (Web)** with a website URL to search that site. Select **Edit** on a result to open the corresponding studio.
+Varsayılan uygulama koyu temalı klasik arayüzü, hareketli düğmeleri, sayfa geçişlerini ve sıvı ilerleme efektlerini kullanır. Siyah çerçeveli logo şeffaf arka planla sunulur. Fotoğraf düzenleyicide **Advanced Photo Studio**, video kartlarında **Edit** gelişmiş araçları açar.
 
-## Data and dependencies
+## Modüller
 
-Settings and the SQLite index use the PhotoFounder directory under Windows Local AppData, or existing project copies when no local copies exist. The application uses internet services for online search and downloads. Video editing uses FFmpeg through imageio-ffmpeg. CUDA is used when the installed PyTorch build and GPU support it.
+| Dosya | Görev |
+| --- | --- |
+| `app.py` | Başlatıcı ve klasik arayüz bağlantıları |
+| `legacy_app.py` | Klasik PySide6 arayüzü ve animasyonlar |
+| `backend_bridge.py` | Arayüz ile modüler arka uç arasındaki uyarlayıcılar |
+| `ai_engine.py` | CLIP, artımlı indeks ve arama |
+| `database.py` | SQLite kayıtları |
+| `web_scraper.py` | Siteye özel arama ve indirme |
+| `photo_studio.py`, `video_studio.py` | Gelişmiş düzenleme ve dışa aktarma |
+| `workers.py`, `ui_widgets.py`, `styles.qss` | Görevler ve alternatif Pro arayüz bileşenleri |
 
-Search providers and individual websites may limit available results. Online editing requires a downloadable video. The project currently runs from Python source.
+Eski indeks kayıtları uygun olduğunda Pro indeksine kopyalanır. Kaynak veritabanı korunur. Web sonuçları sağlayıcıya ve sitenin sunduğu verilere bağlıdır.
+
+## Test
+
+~~~powershell
+python -m unittest discover -s tests -v
+~~~
+
+Çekirdek testler gerçek CLIP modelini indirmeden çalışır. Video dışa aktarma için imageio-ffmpeg kullanılır.
