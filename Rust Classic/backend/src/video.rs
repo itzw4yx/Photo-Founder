@@ -31,7 +31,11 @@ pub fn export(
     let start = num(s, "start", 0.0);
     let end = num(s, "end", 0.0);
     let speed = num(s, "speed", 1.0);
-    if end <= start || speed <= 0.0 || source == output {
+    let same_file = matches!(
+        (std::fs::canonicalize(source), std::fs::canonicalize(output)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if end <= start || speed <= 0.0 || source == output || same_file {
         return Err("Invalid video range or output".into());
     }
     let duration = (end - start) / speed;

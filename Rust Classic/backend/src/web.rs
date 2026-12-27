@@ -22,7 +22,10 @@ pub fn fetch(url: &str, max: u64) -> Result<Vec<u8>> {
         .timeout(std::time::Duration::from_secs(15))
         .call()?;
     let mut bytes = Vec::new();
-    response.into_reader().take(max).read_to_end(&mut bytes)?;
+    response.into_reader().take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err("File is larger than the download limit".into());
+    }
     Ok(bytes)
 }
 fn site(input: &str) -> Result<Url> {
@@ -243,7 +246,7 @@ fn youtube(
         }
     }
     count += youtube_batch(&mut batch, pixels, aspect, category, &mut emit);
-    if !child.wait()?.success() {
+    if !child.wait()?.success() && count == 0 {
         return Err("YouTube search failed. Check yt-dlp and your connection.".into());
     }
     Ok(count)
@@ -372,13 +375,26 @@ pub fn search(
     let mut count = 0usize;
     loop {
         progress(0.1, format!("Searching {domain}, page {}", first / 10 + 1));
-        let html = ureq::get("https://www.bing.com/search")
-            .set("User-Agent", AGENT)
-            .timeout(std::time::Duration::from_secs(15))
-            .query("q", &format!("site:{domain} {query}"))
-            .query("first", &first.to_string())
-            .call()?
-            .into_string()?;
+        let request = || -> Result<String> {
+            Ok(ureq::get("https://www.bing.com/search")
+                .set("User-Agent", AGENT)
+                .timeout(std::time::Duration::from_secs(15))
+                .query("q", &format!("site:{domain} {query}"))
+                .query("first", &first.to_string())
+                .call()?
+                .into_string()?)
+        };
+        let mut attempt = 0;
+        let html = loop {
+            match request() {
+                Ok(html) => break html,
+                Err(e) if attempt == 2 => return Err(e),
+                Err(_) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(attempt));
+                }
+            }
+        };
         let mut pages = Vec::new();
         let mut link_count = 0;
         for cap in links.captures_iter(&html) {
@@ -390,6 +406,9 @@ pub fn search(
             }
         }
         if link_count == 0 {
+            if first == 1 && !html.contains("b_no") {
+                return Err("Bing returned no readable results (blocked or page changed)".into());
+            }
             break;
         }
         let had_pages = !pages.is_empty();
