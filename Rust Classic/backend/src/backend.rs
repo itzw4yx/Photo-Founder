@@ -153,15 +153,23 @@ fn sample(path: &Path) -> Result<(u32, u32, Vec<DynamicImage>)> {
     Ok((w, h, frames))
 }
 
-fn collect(dir: &Path, files: &mut Vec<PathBuf>, cancel: &AtomicBool) -> Result<()> {
+fn collect(dir: &Path, files: &mut Vec<PathBuf>, cancel: &AtomicBool, skipped: &mut usize) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            break;
         }
-        let entry = entry?;
-        let ft = entry.file_type()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => { *skipped += 1; continue; }
+        };
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => { *skipped += 1; continue; }
+        };
         if ft.is_dir() {
-            collect(&entry.path(), files, cancel)?;
+            if collect(&entry.path(), files, cancel, skipped).is_err() {
+                *skipped += 1;
+            }
         } else if ft.is_file() && kind(&entry.path()).is_some() {
             files.push(entry.path());
         }
@@ -178,57 +186,47 @@ pub fn index(
     let root = root.canonicalize()?;
     let root_key = root.to_string_lossy().to_string();
     let mut files = Vec::new();
-    collect(&root, &mut files, cancel)?;
+    let mut skipped = 0;
+    collect(&root, &mut files, cancel, &mut skipped)?;
     let db = connect()?;
-    let total = files.len();
-    let mut failed = 0;
+    let total = files.len() + skipped;
+    let mut failed = skipped;
     let mut processed = 0;
     for (i, path) in files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Ok((processed, failed, total));
         }
         let p = path.to_string_lossy().to_string();
-        let meta = fs::metadata(path)?;
-        let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as i64;
-        let size = meta.len() as i64;
-        let unchanged: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM media WHERE path=?1 AND size=?2 AND modified=?3)",
-            params![p, size, modified],
-            |r| r.get(0),
-        )?;
-        if !unchanged {
-            let result = (|| -> Result<()> {
-                let (width, height, frames) = sample(path)?;
-                let mut vector = vec![0f32; 512];
-                for image in &frames {
-                    for (a, b) in vector.iter_mut().zip(clip.image(image)?) {
-                        *a += b;
-                    }
-                }
-                let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
-                for x in &mut vector {
-                    *x /= norm;
-                }
-                let bytes: Vec<u8> = vector
-                    .iter()
-                    .flat_map(|x| half::f16::from_f32(*x).to_le_bytes())
-                    .collect();
-                db.execute("INSERT OR REPLACE INTO media(path,root,size,modified,kind,width,height,vector) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![p,root_key,size,modified,kind(path).unwrap_or("image"),width,height,bytes])?;
-                Ok(())
-            })();
-            if result.is_err() {
-                failed += 1;
+        let result = (|| -> Result<()> {
+            let meta = fs::metadata(path)?;
+            let modified = meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as i64;
+            let size = meta.len() as i64;
+            let unchanged: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media WHERE path=?1 AND size=?2 AND modified=?3)",
+                params![p, size, modified], |r| r.get(0),
+            )?;
+            if unchanged { return Ok(()); }
+            // A changed file must not retain an obsolete embedding if decoding fails.
+            db.execute("DELETE FROM media WHERE path=?1", [&p])?;
+            let (width, height, frames) = sample(path)?;
+            let mut vector = vec![0f32; 512];
+            for image in &frames {
+                for (a, b) in vector.iter_mut().zip(clip.image(image)?) { *a += b; }
             }
-            processed += 1;
-        }
-        progress(i + 1, total, failed);
+            let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+            for x in &mut vector { *x /= norm; }
+            let bytes: Vec<u8> = vector.iter()
+                .flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect();
+            db.execute("INSERT OR REPLACE INTO media(path,root,size,modified,kind,width,height,vector) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![p,root_key,size,modified,kind(path).unwrap_or("image"),width,height,bytes])?;
+            Ok(())
+        })();
+        if result.is_err() { failed += 1; } else { processed += 1; }
+        progress(i + 1 + skipped, total, failed);
     }
-    // Remove entries for files that no longer exist only after a complete scan.
     if !cancel.load(Ordering::Relaxed) {
         let mut stmt = db.prepare("SELECT path FROM media WHERE root=?1")?;
-        let paths = stmt
-            .query_map([&root_key], |r| r.get::<_, String>(0))?
+        let paths = stmt.query_map([&root_key], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for p in paths {
             if !Path::new(&p).exists() {
@@ -263,6 +261,7 @@ pub fn search(query: Option<&[f32]>, root: &str) -> Result<Vec<Item>> {
     let mut results = Vec::new();
     for row in rows {
         let (path, kind, width, height, bytes) = row?;
+        if !Path::new(&path).is_file() { continue; }
         if root
             .as_ref()
             .is_some_and(|r| !Path::new(&path).starts_with(r))

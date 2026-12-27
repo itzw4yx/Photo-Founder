@@ -40,17 +40,11 @@ impl Clip {
         if w == 0 || h == 0 {
             return Err("Empty image".into());
         }
-        let scale = 224.0 / w.min(h) as f32;
-        let resized = source
-            .resize_exact(
-                (w as f32 * scale).round() as u32,
-                (h as f32 * scale).round() as u32,
-                imageops::FilterType::CatmullRom,
-            )
+        // Crop before resizing so very wide images never allocate a huge intermediate.
+        let side = w.min(h);
+        let crop = source.crop_imm((w - side) / 2, (h - side) / 2, side, side)
+            .resize_exact(224, 224, imageops::FilterType::CatmullRom)
             .to_rgb8();
-        let (rw, rh) = resized.dimensions();
-        let crop =
-            imageops::crop_imm(&resized, (rw - 224) / 2, (rh - 224) / 2, 224, 224).to_image();
         let mean = [0.48145466, 0.4578275, 0.40821073];
         let std = [0.26862954, 0.2613026, 0.2757771];
         let mut pixels = vec![0f32; 3 * 224 * 224];

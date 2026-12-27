@@ -43,6 +43,10 @@ def core_env() -> dict:
     return env
 
 
+class CoreError(RuntimeError):
+    """Operation failed, the core process is still healthy."""
+
+
 class Core:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -120,9 +124,11 @@ class Core:
                 elif kind == "result":
                     return event.get("value")
                 elif kind == "error":
-                    raise RuntimeError(event.get("message", "Rust core failed"))
+                    raise CoreError(event.get("message", "Rust core failed"))
                 elif kind == "eof":
                     raise RuntimeError("Rust core stopped unexpectedly")
+        except CoreError:
+            raise
         except BaseException:
             self.stop()
             raise

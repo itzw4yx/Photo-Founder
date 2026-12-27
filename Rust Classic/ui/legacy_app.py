@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-Image.MAX_IMAGE_PIXELS = None
+Image.MAX_IMAGE_PIXELS = 200_000_000
 IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp'}
 GIF_EXTS = {'.gif'}
 VIDEO_EXTS = {'.mp4', '.webm', '.mov', '.mkv'}
